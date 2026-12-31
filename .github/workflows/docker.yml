@@ -1,164 +1,130 @@
-name: Build
+name: Container Image
 
-on: [push, pull_request]
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - master
+
+permissions:
+  contents: read
+  packages: write
 
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
-
     steps:
-      - uses: actions/checkout@v2
+      - name: Check out repository
+        uses: actions/checkout@v4
 
-      # For multi-platform builds
-      # https://github.com/docker/build-push-action/blob/master/docs/advanced/multi-platform.md
-      - uses: docker/setup-qemu-action@v1
-      - uses: docker/setup-buildx-action@v1
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-      - name: Initialize
-        id: init
-        run: |
-          echo ::set-output name=docker_repo::whoi/$(basename "${{ github.repository }}" | tr A-Z a-z)
-          echo ::set-output name=docker_platforms::linux/amd64,linux/arm64
-
-      - name: Docker meta
+      - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v4
+        uses: docker/metadata-action@v5
         with:
-          images: ${{ steps.init.outputs.docker_repo }}
+          images: |
+            ghcr.io/${{ github.repository }}
+            whoi/${{ github.event.repository.name }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=ref,event=branch
             type=ref,event=tag
-            type=ref,event=pr
             type=sha
 
-      # Enable Docker layer caching in the GitHub Actions cache.
-      #
-      # https://evilmartians.com/chronicles/build-images-on-github-actions-with-docker-layer-caching
-      - name: Cache Docker layers
-        uses: actions/cache@v3
-        with:
-          path: /tmp/.buildx-cache
-          key: ${{ runner.os }}-multi-buildx-${{ github.sha }}
-          restore-keys: ${{ runner.os }}-multi-buildx
-
-      - name: Build the Docker image for native
-        uses: docker/build-push-action@v2
+      - name: Build native container image for testing
+        uses: docker/build-push-action@v6
         with:
           context: .
           load: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: |
+            whoi/ndsf-sealog-server:latest
+            ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-
-          # These are still used by the /version API
           build-args: |
-            GIT_SOURCE=${{ steps.init.outputs.git_source }}
-            GIT_REVISION=${{ steps.init.outputs.git_revision }}
+            GIT_SOURCE=${{ github.server_url }}/${{ github.repository }}
+            GIT_REVISION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
-          cache-from: |
-            type=local,src=/tmp/.buildx-cache
-            type=registry,ref=${{ steps.init.outputs.docker_repo }}:buildcache
-          cache-to: |
-            type=local,dest=/tmp/.buildx-cache-new,mode=max
-
-      - name: Tag latest for CI testing
-        run: |
-          docker tag \
-            ${{ fromJSON(steps.meta.outputs.json).tags[0] }} \
-            ${{ steps.init.outputs.docker_repo }}
-
-      - name: Run test suite
-        run: docker compose run sealog-server npm run start-test
+      - name: Run unit test suite
+        run: docker compose run --rm sealog-server npm run start-test
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: "24"
           check-latest: true
 
-      - name: Run server and Postman tests
+      - name: Run server and Postman integration tests
         run: |
           docker compose up -d
           sleep 10
-          curl http://localhost:8000/sealog-server > /tmp/banner.txt
-          grep "Welcome to sealog-server\!" /tmp/banner.txt
+          curl -fsS http://localhost:8000/sealog-server > /tmp/banner.txt
+          grep 'Welcome to sealog-server!' /tmp/banner.txt
 
-          # Install dependencies
           npm install
-
-          # Run integration tests
           npm run integration-test
 
-          docker compose down
-
-      - name: Update cache
-        run: |
-          rm -rf /tmp/.buildx-cache
-          mv /tmp/.buildx-cache-new /tmp/.buildx-cache
+      - name: Tear down Compose services
+        if: always()
+        run: docker compose down
 
   docker-push:
     runs-on: ubuntu-latest
     needs: build-and-test
-    if: github.ref == 'refs/heads/master' && github.event_name == 'push'
-
+    if: github.event_name != 'pull_request'
     steps:
-      - uses: actions/checkout@v2
+      - name: Check out repository
+        uses: actions/checkout@v4
 
-      - uses: docker/setup-qemu-action@v1
-      - uses: docker/setup-buildx-action@v1
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
 
-      - name: Initialize
-        id: init
-        run: |
-          echo ::set-output name=docker_repo::whoi/$(basename "${{ github.repository }}" | tr A-Z a-z)
-          echo ::set-output name=docker_platforms::linux/amd64,linux/arm64
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@v4
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
         with:
-          images: ${{ steps.init.outputs.docker_repo }}
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=ref,event=branch
-            type=ref,event=tag
-            type=ref,event=pr
-            type=sha
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Log into registry
-        uses: docker/login-action@v1
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_HUB_USER }}
           password: ${{ secrets.DOCKER_HUB_TOKEN }}
 
-      # Restore the cache warmed by the build-and-test job
-      - name: Cache Docker layers
-        uses: actions/cache@v3
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
         with:
-          path: /tmp/.buildx-cache
-          key: ${{ runner.os }}-multi-buildx-${{ github.sha }}
-          restore-keys: ${{ runner.os }}-multi-buildx
+          images: |
+            ghcr.io/${{ github.repository }}
+            whoi/${{ github.event.repository.name }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=branch
+            type=ref,event=tag
+            type=sha
 
-      # Because `docker buildx build` cannot have multiple cache export targets
-      # yet, we build and push separately from the test build above.
-      #
-      # We use the cache warmed by build-and-test, then push both the image and
-      # an updated buildcache up to the registry.
-      - name: Push multi-platform image
-        uses: docker/build-push-action@v2
+      - name: Build and push multi-arch container image
+        uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: ${{ steps.init.outputs.docker_platforms }}
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-
-          # These are still used by the /version API
           build-args: |
-            GIT_SOURCE=${{ steps.init.outputs.git_source }}
-            GIT_REVISION=${{ steps.init.outputs.git_revision }}
-
-          cache-from: |
-            type=local,src=/tmp/.buildx-cache
-          cache-to: |
-            type=registry,ref=${{ steps.init.outputs.docker_repo }}:buildcache,mode=max
+            GIT_SOURCE=${{ github.server_url }}/${{ github.repository }}
+            GIT_REVISION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
